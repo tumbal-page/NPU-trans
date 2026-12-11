@@ -26,7 +26,8 @@ data class ProviderProfile(
 class OnnxDetector(
     context: Context,
     private val modelPath: String,
-    private val backend: BackendType
+    private val backend: BackendType,
+    private val defaultDynamicSize: Long = 640L
 ) : AutoCloseable {
 
     private val env: OrtEnvironment
@@ -67,70 +68,72 @@ class OnnxDetector(
         }
 
         val profilePrefix = File(context.cacheDir, "ort_prof").absolutePath
-        val opts = OrtSession.SessionOptions().apply {
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setIntraOpNumThreads(4)
-            enableProfiling(profilePrefix)
-            try {
-                setSymbolicDimensionValue("batch", 1L)
-                setSymbolicDimensionValue("batch_size", 1L)
-                setSymbolicDimensionValue("height", 640L)
-                setSymbolicDimensionValue("width", 640L)
-            } catch (_: Throwable) {}
-        }
 
-        var usedLabel = backend.label
-        try {
-            when (backend) {
-                BackendType.NPU -> {
-                    val htpPath = if (htpFile.exists()) htpFile.absolutePath else "libQnnHtp.so"
-                    opts.addQnn(
-                        mapOf(
-                            "backend_path" to htpPath,
-                            "htp_performance_mode" to "burst",
-                            "enable_htp_fp16_precision" to "1",
-                            "htp_arch" to "73",
-                            "soc_model" to "68",
-                            "htp_graph_finalization_optimization_mode" to "2"
-                        )
-                    )
-                }
-                BackendType.GPU -> {
-                    val gpuPath = if (gpuFile.exists()) gpuFile.absolutePath else "libQnnGpu.so"
-                    opts.addQnn(
-                        mapOf(
-                            "backend_path" to gpuPath
-                        )
-                    )
-                }
-                BackendType.CPU -> Unit
-            }
-        } catch (t: Throwable) {
-            usedLabel = "CPU(err)"
-            initError = t.message?.take(350)
-        }
-
-        session = try {
-            env.createSession(modelPath, opts)
-        } catch (t: Throwable) {
-            usedLabel = "CPU(fallback)"
-            initError = t.message?.take(350)
-            val fallbackOpts = OrtSession.SessionOptions().apply {
+        fun buildOptions(target: BackendType): OrtSession.SessionOptions {
+            return OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 setIntraOpNumThreads(4)
                 enableProfiling(profilePrefix)
+                try {
+                    setSymbolicDimensionValue("batch", 1L)
+                    setSymbolicDimensionValue("batch_size", 1L)
+                    setSymbolicDimensionValue("height", defaultDynamicSize)
+                    setSymbolicDimensionValue("width", defaultDynamicSize)
+                } catch (_: Throwable) {
+                }
+                when (target) {
+                    BackendType.NPU -> {
+                        val htpPath = if (htpFile.exists()) htpFile.absolutePath else "libQnnHtp.so"
+                        addQnn(
+                            mapOf(
+                                "backend_path" to htpPath,
+                                "htp_performance_mode" to "burst",
+                                "enable_htp_fp16_precision" to "1",
+                                "htp_arch" to "73",
+                                "soc_model" to "68",
+                                "htp_graph_finalization_optimization_mode" to "2"
+                            )
+                        )
+                    }
+                    BackendType.GPU -> {
+                        val gpuPath = if (gpuFile.exists()) gpuFile.absolutePath else "libQnnGpu.so"
+                        addQnn(mapOf("backend_path" to gpuPath))
+                    }
+                    BackendType.CPU -> Unit
+                }
             }
-            env.createSession(modelPath, fallbackOpts)
         }
 
+        val chain = when (backend) {
+            BackendType.NPU -> listOf(BackendType.NPU, BackendType.GPU, BackendType.CPU)
+            BackendType.GPU -> listOf(BackendType.GPU, BackendType.CPU)
+            BackendType.CPU -> listOf(BackendType.CPU)
+        }
+
+        var created: OrtSession? = null
+        var usedLabel = backend.label
+        for ((idx, candidate) in chain.withIndex()) {
+            try {
+                created = env.createSession(modelPath, buildOptions(candidate))
+                usedLabel = if (idx == 0) candidate.label else "${backend.label}->${candidate.label}"
+                break
+            } catch (t: Throwable) {
+                if (initError == null) {
+                    initError = "${candidate.label}: ${t.message?.take(120)}"
+                }
+            }
+        }
+
+        session = created ?: throw IllegalStateException("Gagal buat ORT session: $initError")
         activeBackendLabel = usedLabel
+
         val firstInput = session.inputInfo.entries.first()
         inputName = firstInput.key
         val tensorInfo = firstInput.value.info as? TensorInfo
         val shape = tensorInfo?.shape
         inputShapeStr = shape?.joinToString(prefix = "[", postfix = "]") ?: "[?]"
-        val h = shape?.getOrNull(2)?.toInt() ?: 640
-        inputSize = if (h > 0) h else 640
+        val h = shape?.getOrNull(2)?.toInt() ?: defaultDynamicSize.toInt()
+        inputSize = if (h > 0) h else defaultDynamicSize.toInt()
     }
 
     fun collectProfile(): ProviderProfile {
@@ -168,17 +171,7 @@ class OnnxDetector(
             }
 
             val pct = if (totalUs > 0L) ((qnnUs * 100L) / totalUs).toInt() else 0
-            val diag = if (qnnNodes == 0 && backend != BackendType.CPU) {
-                val log = try {
-                    val pid = android.os.Process.myPid()
-                    val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "--pid=$pid", "-v", "brief"))
-                    proc.inputStream.bufferedReader().readLines()
-                        .filter { l -> val x = l.lowercase(); "qnn" in x || "onnx" in x || "htp" in x || "fastrpc" in x }
-                        .takeLast(4).joinToString(" | ") { it.take(100) }
-                } catch (e: Throwable) { "logerr:${e.message}" }
-                listOfNotNull(initError, log.ifEmpty { "no-qnn-log" }).joinToString(" | ")
-            } else initError
-            ProviderProfile(qnnNodes, cpuNodes, otherNodes, pct, qnnLibFound, diag)
+            ProviderProfile(qnnNodes, cpuNodes, otherNodes, pct, qnnLibFound, initError)
         } catch (t: Throwable) {
             ProviderProfile(0, 0, 0, 0, qnnLibFound, initError ?: "prof: ${t.message?.take(40)}")
         }
