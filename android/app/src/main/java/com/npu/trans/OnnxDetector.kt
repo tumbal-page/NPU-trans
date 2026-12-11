@@ -71,10 +71,10 @@ class OnnxDetector(
             setIntraOpNumThreads(4)
             enableProfiling(profilePrefix)
             try {
-                addFreeDimensionOverrideByName("batch", 1L)
-                addFreeDimensionOverrideByName("batch_size", 1L)
-                addFreeDimensionOverrideByName("height", 640L)
-                addFreeDimensionOverrideByName("width", 640L)
+                setSymbolicDimensionValue("batch", 1L)
+                setSymbolicDimensionValue("batch_size", 1L)
+                setSymbolicDimensionValue("height", 640L)
+                setSymbolicDimensionValue("width", 640L)
             } catch (_: Throwable) {}
         }
 
