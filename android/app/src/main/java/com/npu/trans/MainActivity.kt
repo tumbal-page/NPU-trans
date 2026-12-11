@@ -213,7 +213,7 @@ class MainActivity : AppCompatActivity() {
                             }
 
                             withContext(Dispatchers.Main) {
-                                tvStatus.text = "Scan ${idx + 1}/${windowStarts.size} (${detector.activeBackendLabel}, ${ms}ms)..."
+                                tvStatus.text = "Scan ${idx + 1}/${windowStarts.size} (${detector.mode.label} • ${detector.activeBackendLabel}, ${ms}ms)..."
                             }
                         }
 
@@ -228,7 +228,7 @@ class MainActivity : AppCompatActivity() {
                             else -> "${detector.activeBackendLabel} FALLBACK CPU (QNN:0 CPU:${prof.cpuNodes})"
                         }
 
-                        val info = "$epStatus\nin=${detector.inputShapeStr} • ${windowStarts.size} win • avg ${avgMs}ms/win • ${merged.size} balon"
+                        val info = "${detector.mode.label} • $epStatus\nin=${detector.inputShapeStr} • ${windowStarts.size} win • avg ${avgMs}ms/win • ${merged.size} balon"
                         merged to info
                     }
                 }

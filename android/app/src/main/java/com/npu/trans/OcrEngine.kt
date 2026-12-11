@@ -24,15 +24,21 @@ enum class OcrMode(val label: String) {
 
 class OcrEngine(
     context: Context,
-    modelPath: String,
+    private val modelPath: String,
     dictPath: String,
-    backend: BackendType
+    private val backend: BackendType
 ) : AutoCloseable {
 
     private val env: OrtEnvironment
-    private val session: OrtSession
+    private val htpFile: File
+    private val gpuFile: File
+    private val fallbackChain: List<BackendType>
+    private var chainIdx = 0
+    private var session: OrtSession
+
     val mode: OcrMode
-    val activeBackendLabel: String
+    var activeBackendLabel: String
+        private set
     private val hasValidMask: Boolean
     private val inputName: String
     private val vocab: List<String>
@@ -53,44 +59,10 @@ class OcrEngine(
         }
 
         env = OrtEnvironment.getEnvironment(OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING, "NPU-Trans")
-        val htpFile = File(nativeLibDir, "libQnnHtp.so")
-        val gpuFile = File(nativeLibDir, "libQnnGpu.so")
+        htpFile = File(nativeLibDir, "libQnnHtp.so")
+        gpuFile = File(nativeLibDir, "libQnnGpu.so")
 
-        fun buildOptions(target: BackendType): OrtSession.SessionOptions {
-            return OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setIntraOpNumThreads(4)
-                try {
-                    setSymbolicDimensionValue("batch", 1L)
-                    setSymbolicDimensionValue("batch_size", 1L)
-                    setSymbolicDimensionValue("width", 320L)
-                    setSymbolicDimensionValue("dynamic_axes_1", 320L)
-                } catch (_: Throwable) {
-                }
-                when (target) {
-                    BackendType.NPU -> {
-                        val htpPath = if (htpFile.exists()) htpFile.absolutePath else "libQnnHtp.so"
-                        addQnn(
-                            mapOf(
-                                "backend_path" to htpPath,
-                                "htp_performance_mode" to "burst",
-                                "enable_htp_fp16_precision" to "1",
-                                "htp_arch" to "73",
-                                "soc_model" to "68",
-                                "htp_graph_finalization_optimization_mode" to "2"
-                            )
-                        )
-                    }
-                    BackendType.GPU -> {
-                        val gpuPath = if (gpuFile.exists()) gpuFile.absolutePath else "libQnnGpu.so"
-                        addQnn(mapOf("backend_path" to gpuPath))
-                    }
-                    BackendType.CPU -> Unit
-                }
-            }
-        }
-
-        val chain = when (backend) {
+        fallbackChain = when (backend) {
             BackendType.NPU -> listOf(BackendType.NPU, BackendType.GPU, BackendType.CPU)
             BackendType.GPU -> listOf(BackendType.GPU, BackendType.CPU)
             BackendType.CPU -> listOf(BackendType.CPU)
@@ -99,9 +71,10 @@ class OcrEngine(
         var created: OrtSession? = null
         var usedLabel = backend.label
         var lastErr: String? = null
-        for ((idx, candidate) in chain.withIndex()) {
+        for ((idx, candidate) in fallbackChain.withIndex()) {
             try {
                 created = env.createSession(modelPath, buildOptions(candidate))
+                chainIdx = idx
                 usedLabel = if (idx == 0) candidate.label else "${backend.label}->${candidate.label}"
                 break
             } catch (t: Throwable) {
@@ -117,6 +90,73 @@ class OcrEngine(
         hasValidMask = "V" in inputs
         inputName = session.inputInfo.keys.first()
         vocab = loadDictionary(File(dictPath), mode)
+    }
+
+    private fun buildOptions(target: BackendType): OrtSession.SessionOptions {
+        return OrtSession.SessionOptions().apply {
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setIntraOpNumThreads(4)
+            try {
+                setSymbolicDimensionValue("N", 1L)
+                setSymbolicDimensionValue("batch", 1L)
+                setSymbolicDimensionValue("batch_size", 1L)
+                setSymbolicDimensionValue("width", 320L)
+                setSymbolicDimensionValue("dynamic_axes_1", 320L)
+            } catch (_: Throwable) {
+            }
+            when (target) {
+                BackendType.NPU -> {
+                    val htpPath = if (htpFile.exists()) htpFile.absolutePath else "libQnnHtp.so"
+                    addQnn(
+                        mapOf(
+                            "backend_path" to htpPath,
+                            "htp_performance_mode" to "burst",
+                            "enable_htp_fp16_precision" to "1",
+                            "htp_arch" to "73",
+                            "soc_model" to "68",
+                            "htp_graph_finalization_optimization_mode" to "2"
+                        )
+                    )
+                }
+                BackendType.GPU -> {
+                    val gpuPath = if (gpuFile.exists()) gpuFile.absolutePath else "libQnnGpu.so"
+                    addQnn(mapOf("backend_path" to gpuPath))
+                }
+                BackendType.CPU -> Unit
+            }
+        }
+    }
+
+    private fun switchToNextBackend(): Boolean {
+        try {
+            session.close()
+        } catch (_: Throwable) {
+        }
+        while (chainIdx + 1 < fallbackChain.size) {
+            chainIdx++
+            val candidate = fallbackChain[chainIdx]
+            try {
+                session = env.createSession(modelPath, buildOptions(candidate))
+                activeBackendLabel = "${backend.label}->${candidate.label}"
+                return true
+            } catch (_: Throwable) {
+            }
+        }
+        return false
+    }
+
+    private fun <T> runWithFallback(block: (OrtSession) -> T): T {
+        var lastErr: Throwable? = null
+        while (true) {
+            try {
+                return block(session)
+            } catch (t: Throwable) {
+                lastErr = t
+                if (!switchToNextBackend()) {
+                    throw lastErr
+                }
+            }
+        }
     }
 
     fun recognize(crop: Bitmap): Pair<String, Long> {
@@ -136,7 +176,6 @@ class OcrEngine(
         small.getPixels(pixels, 0, rw, 0, 0, rw, rh)
         if (small !== crop) small.recycle()
 
-        // Border median RGB (top, bottom, left, right edges)
         val borderCount = 2 * rw + 2 * rh
         val br = IntArray(borderCount)
         val bg = IntArray(borderCount)
@@ -219,15 +258,17 @@ class OcrEngine(
             tensors["H"] = OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(h)), longArrayOf(1L))
             tensors["W"] = OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(w)), longArrayOf(1L))
 
-            session.run(tensors).use { res ->
-                val ids = extractIds(res[0].value)
-                val eos = vocab.size
-                val sb = StringBuilder()
-                for (id in ids) {
-                    if (id == eos) break
-                    if (id in vocab.indices) sb.append(vocab[id])
+            return runWithFallback { s ->
+                s.run(tensors).use { res ->
+                    val ids = extractIds(res[0].value)
+                    val eos = vocab.size
+                    val sb = StringBuilder()
+                    for (id in ids) {
+                        if (id == eos) break
+                        if (id in vocab.indices) sb.append(vocab[id])
+                    }
+                    sb.toString().trim()
                 }
-                return sb.toString().trim()
             }
         } finally {
             tensors.values.forEach { it.close() }
@@ -266,32 +307,35 @@ class OcrEngine(
 
         val shape = longArrayOf(1, 3, targetH.toLong(), targetW.toLong())
         OnnxTensor.createTensor(env, FloatBuffer.wrap(inputArr), shape).use { tensor ->
-            session.run(mapOf(inputName to tensor)).use { res ->
-                @Suppress("UNCHECKED_CAST")
-                val arr3 = res[0].value as? Array<Array<FloatArray>> ?: return ""
-                val seq = arr3.firstOrNull() ?: return ""
-                val sb = StringBuilder()
-                var prev = 0
-                for (step in seq) {
-                    var bestIdx = 0
-                    var bestVal = Float.NEGATIVE_INFINITY
-                    for (i in step.indices) {
-                        if (step[i] > bestVal) {
-                            bestVal = step[i]
-                            bestIdx = i
+            val inputs = mapOf(inputName to tensor)
+            return runWithFallback { s ->
+                s.run(inputs).use { res ->
+                    @Suppress("UNCHECKED_CAST")
+                    val arr3 = res[0].value as? Array<Array<FloatArray>> ?: return@use ""
+                    val seq = arr3.firstOrNull() ?: return@use ""
+                    val sb = StringBuilder()
+                    var prev = 0
+                    for (step in seq) {
+                        var bestIdx = 0
+                        var bestVal = Float.NEGATIVE_INFINITY
+                        for (i in step.indices) {
+                            if (step[i] > bestVal) {
+                                bestVal = step[i]
+                                bestIdx = i
+                            }
                         }
-                    }
-                    if (bestIdx != 0 && bestIdx != prev) {
-                        val charIdx = bestIdx - 1
-                        if (charIdx in vocab.indices) {
-                            sb.append(vocab[charIdx])
-                        } else if (charIdx == vocab.size) {
-                            sb.append(' ')
+                        if (bestIdx != 0 && bestIdx != prev) {
+                            val charIdx = bestIdx - 1
+                            if (charIdx in vocab.indices) {
+                                sb.append(vocab[charIdx])
+                            } else if (charIdx == vocab.size) {
+                                sb.append(' ')
+                            }
                         }
+                        prev = bestIdx
                     }
-                    prev = bestIdx
+                    sb.toString().trim()
                 }
-                return sb.toString().trim()
             }
         }
     }
@@ -352,7 +396,6 @@ class OcrEngine(
                 val arr = JSONObject(text).getJSONArray("characters")
                 return List(arr.length()) { arr.getString(it) }
             }
-            // PaddleOCR inference.yml parser (character_dict: list)
             if (text.contains("character_dict:")) {
                 val out = mutableListOf<String>()
                 var inDict = false
@@ -374,7 +417,6 @@ class OcrEngine(
                 }
                 if (out.isNotEmpty()) return out
             }
-            // Plain text 1 char per line (ppocrv6_dict.txt)
             return text.lines().filter { it.isNotEmpty() }
         }
     }

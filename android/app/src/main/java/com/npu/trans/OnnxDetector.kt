@@ -11,8 +11,14 @@ import android.system.Os
 import org.json.JSONArray
 import java.io.File
 import java.nio.FloatBuffer
+import java.nio.LongBuffer
 import kotlin.math.max
 import kotlin.math.min
+
+enum class DetectorMode(val label: String) {
+    YOLO("YOLO"),
+    RT_DETR("RT-DETR")
+}
 
 data class ProviderProfile(
     val qnnNodes: Int,
@@ -31,11 +37,21 @@ class OnnxDetector(
 ) : AutoCloseable {
 
     private val env: OrtEnvironment
-    private val session: OrtSession
+    private val htpFile: File
+    private val gpuFile: File
+    private val profilePrefix: String
+    private val fallbackChain: List<BackendType>
+    private var chainIdx = 0
+    private var session: OrtSession
+
     val inputName: String
+    val origSizeInputName: String?
+    val mode: DetectorMode
     val inputSize: Int
     val inputShapeStr: String
-    val activeBackendLabel: String
+    var activeBackendLabel: String
+        private set
+
     private val qnnLibFound: Boolean
     private var initError: String? = null
     private var profilingEnded = false
@@ -58,53 +74,17 @@ class OnnxDetector(
         }
 
         env = OrtEnvironment.getEnvironment(OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING, "NPU-Trans")
+        htpFile = File(nativeLibDir, "libQnnHtp.so")
+        gpuFile = File(nativeLibDir, "libQnnGpu.so")
+        profilePrefix = File(context.cacheDir, "ort_prof").absolutePath
 
-        val htpFile = File(nativeLibDir, "libQnnHtp.so")
-        val gpuFile = File(nativeLibDir, "libQnnGpu.so")
         qnnLibFound = when (backend) {
             BackendType.NPU -> htpFile.exists()
             BackendType.GPU -> gpuFile.exists()
             BackendType.CPU -> true
         }
 
-        val profilePrefix = File(context.cacheDir, "ort_prof").absolutePath
-
-        fun buildOptions(target: BackendType): OrtSession.SessionOptions {
-            return OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setIntraOpNumThreads(4)
-                enableProfiling(profilePrefix)
-                try {
-                    setSymbolicDimensionValue("batch", 1L)
-                    setSymbolicDimensionValue("batch_size", 1L)
-                    setSymbolicDimensionValue("height", defaultDynamicSize)
-                    setSymbolicDimensionValue("width", defaultDynamicSize)
-                } catch (_: Throwable) {
-                }
-                when (target) {
-                    BackendType.NPU -> {
-                        val htpPath = if (htpFile.exists()) htpFile.absolutePath else "libQnnHtp.so"
-                        addQnn(
-                            mapOf(
-                                "backend_path" to htpPath,
-                                "htp_performance_mode" to "burst",
-                                "enable_htp_fp16_precision" to "1",
-                                "htp_arch" to "73",
-                                "soc_model" to "68",
-                                "htp_graph_finalization_optimization_mode" to "2"
-                            )
-                        )
-                    }
-                    BackendType.GPU -> {
-                        val gpuPath = if (gpuFile.exists()) gpuFile.absolutePath else "libQnnGpu.so"
-                        addQnn(mapOf("backend_path" to gpuPath))
-                    }
-                    BackendType.CPU -> Unit
-                }
-            }
-        }
-
-        val chain = when (backend) {
+        fallbackChain = when (backend) {
             BackendType.NPU -> listOf(BackendType.NPU, BackendType.GPU, BackendType.CPU)
             BackendType.GPU -> listOf(BackendType.GPU, BackendType.CPU)
             BackendType.CPU -> listOf(BackendType.CPU)
@@ -112,9 +92,10 @@ class OnnxDetector(
 
         var created: OrtSession? = null
         var usedLabel = backend.label
-        for ((idx, candidate) in chain.withIndex()) {
+        for ((idx, candidate) in fallbackChain.withIndex()) {
             try {
                 created = env.createSession(modelPath, buildOptions(candidate))
+                chainIdx = idx
                 usedLabel = if (idx == 0) candidate.label else "${backend.label}->${candidate.label}"
                 break
             } catch (t: Throwable) {
@@ -127,13 +108,104 @@ class OnnxDetector(
         session = created ?: throw IllegalStateException("Gagal buat ORT session: $initError")
         activeBackendLabel = usedLabel
 
-        val firstInput = session.inputInfo.entries.first()
-        inputName = firstInput.key
-        val tensorInfo = firstInput.value.info as? TensorInfo
+        val inputKeys = session.inputInfo.keys
+        origSizeInputName = inputKeys.firstOrNull { it.equals("orig_target_sizes", ignoreCase = true) }
+        inputName = inputKeys.firstOrNull { it != origSizeInputName } ?: inputKeys.first()
+
+        val outputKeys = session.outputInfo.keys
+        mode = if (origSizeInputName != null ||
+            (outputKeys.size >= 3 && outputKeys.any { it.equals("boxes", ignoreCase = true) })
+        ) {
+            DetectorMode.RT_DETR
+        } else {
+            DetectorMode.YOLO
+        }
+
+        val tensorInfo = session.inputInfo[inputName]?.info as? TensorInfo
         val shape = tensorInfo?.shape
         inputShapeStr = shape?.joinToString(prefix = "[", postfix = "]") ?: "[?]"
         val h = shape?.getOrNull(2)?.toInt() ?: defaultDynamicSize.toInt()
         inputSize = if (h > 0) h else defaultDynamicSize.toInt()
+    }
+
+    private fun buildOptions(target: BackendType): OrtSession.SessionOptions {
+        return OrtSession.SessionOptions().apply {
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setIntraOpNumThreads(4)
+            enableProfiling(profilePrefix)
+            try {
+                setSymbolicDimensionValue("N", 1L)
+                setSymbolicDimensionValue("batch", 1L)
+                setSymbolicDimensionValue("batch_size", 1L)
+                setSymbolicDimensionValue("height", defaultDynamicSize)
+                setSymbolicDimensionValue("width", defaultDynamicSize)
+            } catch (_: Throwable) {
+            }
+            when (target) {
+                BackendType.NPU -> {
+                    val htpPath = if (htpFile.exists()) htpFile.absolutePath else "libQnnHtp.so"
+                    addQnn(
+                        mapOf(
+                            "backend_path" to htpPath,
+                            "htp_performance_mode" to "burst",
+                            "enable_htp_fp16_precision" to "1",
+                            "htp_arch" to "73",
+                            "soc_model" to "68",
+                            "htp_graph_finalization_optimization_mode" to "2"
+                        )
+                    )
+                }
+                BackendType.GPU -> {
+                    val gpuPath = if (gpuFile.exists()) gpuFile.absolutePath else "libQnnGpu.so"
+                    addQnn(mapOf("backend_path" to gpuPath))
+                }
+                BackendType.CPU -> Unit
+            }
+        }
+    }
+
+    private fun switchToNextBackend(cause: Throwable): Boolean {
+        if (initError == null) {
+            initError = "${fallbackChain[chainIdx].label} run: ${cause.message?.take(100)}"
+        }
+        if (!profilingEnded) {
+            try {
+                File(session.endProfiling()).delete()
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            session.close()
+        } catch (_: Throwable) {
+        }
+
+        while (chainIdx + 1 < fallbackChain.size) {
+            chainIdx++
+            val candidate = fallbackChain[chainIdx]
+            try {
+                session = env.createSession(modelPath, buildOptions(candidate))
+                profilingEnded = false
+                activeBackendLabel = "${backend.label}->${candidate.label}"
+                return true
+            } catch (t: Throwable) {
+                initError = "${candidate.label}: ${t.message?.take(100)}"
+            }
+        }
+        return false
+    }
+
+    private fun <T> runWithFallback(block: (OrtSession) -> T): T {
+        var lastErr: Throwable? = null
+        while (true) {
+            try {
+                return block(session)
+            } catch (t: Throwable) {
+                lastErr = t
+                if (!switchToNextBackend(t)) {
+                    throw lastErr
+                }
+            }
+        }
     }
 
     fun collectProfile(): ProviderProfile {
@@ -196,14 +268,147 @@ class OnnxDetector(
 
         val shape = longArrayOf(1, 3, n.toLong(), n.toLong())
         val t0 = System.nanoTime()
-        val rawBoxes = OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArray), shape).use { tensor ->
-            session.run(mapOf(inputName to tensor)).use { results ->
-                val outVal = results[0].value
-                parseYoloOutput(outVal, n.toFloat(), confThreshold)
+        val rawBoxes = if (mode == DetectorMode.RT_DETR) {
+            val tensors = mutableMapOf<String, OnnxTensor>()
+            try {
+                tensors[inputName] = OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArray), shape)
+                if (origSizeInputName != null) {
+                    val sizes = longArrayOf(n.toLong(), n.toLong())
+                    tensors[origSizeInputName] = OnnxTensor.createTensor(env, LongBuffer.wrap(sizes), longArrayOf(1L, 2L))
+                }
+                runWithFallback { s ->
+                    s.run(tensors).use { results ->
+                        parseRtDetrOutput(results, n.toFloat(), confThreshold)
+                    }
+                }
+            } finally {
+                tensors.values.forEach { it.close() }
+            }
+        } else {
+            OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArray), shape).use { tensor ->
+                val inputs = mapOf(inputName to tensor)
+                runWithFallback { s ->
+                    s.run(inputs).use { results ->
+                        parseYoloOutput(results[0].value, n.toFloat(), confThreshold)
+                    }
+                }
             }
         }
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         return rawBoxes to elapsedMs
+    }
+
+    private fun parseRtDetrOutput(
+        results: OrtSession.Result,
+        modelDim: Float,
+        confThresh: Float
+    ): List<DetectionBox> {
+        val labelsVal = results.get("labels").orElse(null)?.value ?: if (results.size() > 0) results[0].value else null
+        val boxesVal = results.get("boxes").orElse(null)?.value ?: if (results.size() > 1) results[1].value else null
+        val scoresVal = results.get("scores").orElse(null)?.value ?: if (results.size() > 2) results[2].value else null
+
+        val labels = flattenIntArray(labelsVal)
+        val scores = flattenFloatArray(scoresVal)
+        val boxes = extractBoxes2D(boxesVal)
+        val count = min(scores.size, boxes.size)
+        if (count == 0) return emptyList()
+
+        val textBoxes = mutableListOf<DetectionBox>()
+        val bubbleBoxes = mutableListOf<DetectionBox>()
+
+        for (i in 0 until count) {
+            val score = scores[i]
+            if (score < confThresh) continue
+            val b = boxes[i]
+            if (b.size < 4) continue
+            val scale = if (b[2] <= 1.5f && b[3] <= 1.5f) modelDim else 1f
+            val x1 = (b[0] * scale).coerceIn(0f, modelDim)
+            val y1 = (b[1] * scale).coerceIn(0f, modelDim)
+            val x2 = (b[2] * scale).coerceIn(0f, modelDim)
+            val y2 = (b[3] * scale).coerceIn(0f, modelDim)
+            if (x2 - x1 < 4f || y2 - y1 < 4f) continue
+
+            val cls = if (i < labels.size) labels[i] else 0
+            val det = DetectionBox(x1, y1, x2, y2, score, cls)
+            if (cls == 1 || cls == 2) {
+                textBoxes.add(det)
+            } else {
+                bubbleBoxes.add(det)
+            }
+        }
+
+        // Prefer tight text_bubble (1) & text_free (2) crops for OCR; keep bubble (0) only if no text box overlaps it
+        val keptText = nms(textBoxes, 0.45f)
+        val keptBubbles = nms(bubbleBoxes, 0.45f)
+        val finalBoxes = ArrayList<DetectionBox>(keptText.size + keptBubbles.size)
+        finalBoxes.addAll(keptText)
+        for (bub in keptBubbles) {
+            val covered = keptText.any { txt ->
+                val cx = (txt.x1 + txt.x2) * 0.5f
+                val cy = (txt.y1 + txt.y2) * 0.5f
+                val centerInside = cx in bub.x1..bub.x2 && cy in bub.y1..bub.y2
+                centerInside || iou(bub, txt) > 0.15f
+            }
+            if (!covered) finalBoxes.add(bub)
+        }
+        return finalBoxes
+    }
+
+    private fun flattenIntArray(v: Any?): IntArray {
+        return when (v) {
+            is LongArray -> IntArray(v.size) { v[it].toInt() }
+            is IntArray -> v
+            is FloatArray -> IntArray(v.size) { v[it].toInt() }
+            is Array<*> -> {
+                val out = mutableListOf<Int>()
+                fun walk(x: Any?) {
+                    when (x) {
+                        is LongArray -> x.forEach { out.add(it.toInt()) }
+                        is IntArray -> x.forEach { out.add(it) }
+                        is FloatArray -> x.forEach { out.add(it.toInt()) }
+                        is Array<*> -> x.forEach { walk(it) }
+                    }
+                }
+                walk(v)
+                out.toIntArray()
+            }
+            else -> IntArray(0)
+        }
+    }
+
+    private fun flattenFloatArray(v: Any?): FloatArray {
+        return when (v) {
+            is FloatArray -> v
+            is Array<*> -> {
+                val out = mutableListOf<Float>()
+                fun walk(x: Any?) {
+                    when (x) {
+                        is FloatArray -> x.forEach { out.add(it) }
+                        is Array<*> -> x.forEach { walk(it) }
+                    }
+                }
+                walk(v)
+                out.toFloatArray()
+            }
+            else -> FloatArray(0)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun extractBoxes2D(v: Any?): Array<FloatArray> {
+        return when (v) {
+            is Array<*> -> {
+                val first = v.firstOrNull()
+                if (first is FloatArray) {
+                    v as Array<FloatArray>
+                } else if (first is Array<*>) {
+                    (first as? Array<FloatArray>) ?: emptyArray()
+                } else {
+                    emptyArray()
+                }
+            }
+            else -> emptyArray()
+        }
     }
 
     private fun parseYoloOutput(
