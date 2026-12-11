@@ -9,7 +9,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="10dp"
+        android:padding="8dp"
         android:background="#161B22">
 
         <LinearLayout
@@ -21,10 +21,10 @@
             <Button
                 android:id="@+id/btnPickCbz"
                 android:layout_width="0dp"
-                android:layout_height="40dp"
+                android:layout_height="38dp"
                 android:layout_weight="1"
-                android:text="Pilih CBZ/ZIP"
-                android:textSize="12sp"
+                android:text="CBZ/ZIP"
+                android:textSize="11sp"
                 android:textAllCaps="false"
                 android:backgroundTint="#21262D"
                 android:textColor="#E6EDF3" />
@@ -32,11 +32,11 @@
             <Button
                 android:id="@+id/btnPickModel"
                 android:layout_width="0dp"
-                android:layout_height="40dp"
+                android:layout_height="38dp"
                 android:layout_weight="1"
-                android:layout_marginStart="6dp"
-                android:text="Pilih ONNX"
-                android:textSize="12sp"
+                android:layout_marginStart="4dp"
+                android:text="Detector"
+                android:textSize="11sp"
                 android:textAllCaps="false"
                 android:backgroundTint="#21262D"
                 android:textColor="#E6EDF3" />
@@ -44,10 +44,10 @@
             <Button
                 android:id="@+id/btnBackend"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginStart="6dp"
+                android:layout_height="38dp"
+                android:layout_marginStart="4dp"
                 android:text="NPU"
-                android:textSize="12sp"
+                android:textSize="11sp"
                 android:textAllCaps="false"
                 android:backgroundTint="#1F6FEB"
                 android:textColor="#FFFFFF" />
@@ -55,13 +55,66 @@
             <Button
                 android:id="@+id/btnScan"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginStart="6dp"
+                android:layout_height="38dp"
+                android:layout_marginStart="4dp"
                 android:text="Scan"
-                android:textSize="12sp"
+                android:textSize="11sp"
                 android:textAllCaps="false"
                 android:backgroundTint="#238636"
                 android:textColor="#FFFFFF" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <Button
+                android:id="@+id/btnPickOcr"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1"
+                android:text="OCR ONNX"
+                android:textSize="11sp"
+                android:textAllCaps="false"
+                android:backgroundTint="#21262D"
+                android:textColor="#E6EDF3" />
+
+            <Button
+                android:id="@+id/btnPickDict"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1"
+                android:layout_marginStart="4dp"
+                android:text="OCR Dict"
+                android:textSize="11sp"
+                android:textAllCaps="false"
+                android:backgroundTint="#21262D"
+                android:textColor="#E6EDF3" />
+
+            <Button
+                android:id="@+id/btnRunOcr"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginStart="4dp"
+                android:text="Baca OCR"
+                android:textSize="11sp"
+                android:textAllCaps="false"
+                android:backgroundTint="#8957E5"
+                android:textColor="#FFFFFF" />
+
+            <Button
+                android:id="@+id/btnShowTexts"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginStart="4dp"
+                android:text="Teks"
+                android:textSize="11sp"
+                android:textAllCaps="false"
+                android:backgroundTint="#30363D"
+                android:textColor="#E6EDF3" />
         </LinearLayout>
 
         <TextView
@@ -69,7 +122,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="Pilih file .cbz/.zip dan model detector .onnx"
+            android:text="Pilih CBZ/ZIP + Detector, lalu Scan &amp; Baca OCR"
             android:textColor="#8B949E"
             android:textSize="12sp" />
     </LinearLayout>

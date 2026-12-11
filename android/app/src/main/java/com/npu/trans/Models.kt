@@ -23,5 +23,6 @@ data class DetectionBox(
     val x2: Float,
     val y2: Float,
     val confidence: Float,
-    val classId: Int
+    val classId: Int,
+    val text: String = ""
 )

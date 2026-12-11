@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.widget.Button
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -24,6 +25,9 @@ class MainActivity : AppCompatActivity() {
     private var stripReader: CbzStripReader? = null
     private var adapter: StripAdapter? = null
     private var modelFile: File? = null
+    private var ocrModelFile: File? = null
+    private var ocrDictFile: File? = null
+    private var detectedBoxes: List<DetectionBox> = emptyList()
     private var currentBackend = BackendType.NPU
 
     private val pickCbzLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -33,7 +37,26 @@ class MainActivity : AppCompatActivity() {
 
     private val pickModelLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         uri ?: return@registerForActivityResult
-        loadModel(uri)
+        copyToModels(uri, "detector.onnx") { saved ->
+            modelFile = saved
+            tvStatus.text = "Detector siap (${saved.length() / 1024} KB)."
+        }
+    }
+
+    private val pickOcrLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        uri ?: return@registerForActivityResult
+        copyToModels(uri, "ocr.onnx") { saved ->
+            ocrModelFile = saved
+            tvStatus.text = "OCR model siap (${saved.length() / 1024} KB). Pilih OCR Dict jika belum."
+        }
+    }
+
+    private val pickDictLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        uri ?: return@registerForActivityResult
+        copyToModels(uri, "ocr_dict.dat") { saved ->
+            ocrDictFile = saved
+            tvStatus.text = "OCR Dict siap (${saved.length() / 1024} KB)."
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,9 +71,14 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnPickCbz).setOnClickListener {
             pickCbzLauncher.launch(arrayOf("*/*"))
         }
-
         findViewById<Button>(R.id.btnPickModel).setOnClickListener {
             pickModelLauncher.launch(arrayOf("*/*"))
+        }
+        findViewById<Button>(R.id.btnPickOcr).setOnClickListener {
+            pickOcrLauncher.launch(arrayOf("*/*"))
+        }
+        findViewById<Button>(R.id.btnPickDict).setOnClickListener {
+            pickDictLauncher.launch(arrayOf("*/*"))
         }
 
         btnBackend.setOnClickListener {
@@ -65,11 +93,44 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnScan).setOnClickListener {
             runAutoScan()
         }
+        findViewById<Button>(R.id.btnRunOcr).setOnClickListener {
+            runOcrOnBoxes()
+        }
+        findViewById<Button>(R.id.btnShowTexts).setOnClickListener {
+            showOcrDialog()
+        }
 
-        val cachedModel = File(filesDir, "models/detector.onnx")
-        if (cachedModel.exists()) {
-            modelFile = cachedModel
-            tvStatus.text = "Model siap: detector.onnx (${cachedModel.length() / 1024} KB). Pilih CBZ/ZIP."
+        val dir = File(filesDir, "models")
+        File(dir, "detector.onnx").takeIf { it.exists() }?.let { modelFile = it }
+        File(dir, "ocr.onnx").takeIf { it.exists() }?.let { ocrModelFile = it }
+        File(dir, "ocr_dict.dat").takeIf { it.exists() }?.let { ocrDictFile = it }
+
+        val ready = buildList {
+            modelFile?.let { add("Det:${it.length() / 1024}KB") }
+            ocrModelFile?.let { add("OCR:${it.length() / 1024}KB") }
+            ocrDictFile?.let { add("Dict:OK") }
+        }
+        if (ready.isNotEmpty()) {
+            tvStatus.text = "Cache siap (${ready.joinToString(", ")}). Pilih CBZ/ZIP."
+        }
+    }
+
+    private fun copyToModels(uri: Uri, destName: String, onDone: (File) -> Unit) {
+        tvStatus.text = "Menyalin $destName..."
+        lifecycleScope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    val dir = File(filesDir, "models").apply { mkdirs() }
+                    val out = File(dir, destName)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        out.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    out
+                }
+                onDone(saved)
+            } catch (t: Throwable) {
+                tvStatus.text = "Gagal salin $destName: ${t.message}"
+            }
         }
     }
 
@@ -82,31 +143,12 @@ class MainActivity : AppCompatActivity() {
                     CbzStripReader(file)
                 }
                 stripReader = reader
+                detectedBoxes = emptyList()
                 adapter = StripAdapter(reader, lifecycleScope)
                 rvStrip.adapter = adapter
                 tvStatus.text = "Strip siap: ${reader.pages.size} hal (${reader.virtualWidth}x${reader.totalHeight}px)"
             } catch (t: Throwable) {
                 tvStatus.text = "Gagal buka CBZ: ${t.message}"
-            }
-        }
-    }
-
-    private fun loadModel(uri: Uri) {
-        tvStatus.text = "Menyalin model ONNX..."
-        lifecycleScope.launch {
-            try {
-                val saved = withContext(Dispatchers.IO) {
-                    val dir = File(filesDir, "models").apply { mkdirs() }
-                    val out = File(dir, "detector.onnx")
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        out.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    out
-                }
-                modelFile = saved
-                tvStatus.text = "Model tersimpan (${saved.length() / 1024} KB). Siap Scan."
-            } catch (t: Throwable) {
-                tvStatus.text = "Gagal salin model: ${t.message}"
             }
         }
     }
@@ -117,11 +159,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val model = modelFile ?: run {
-            tvStatus.text = "Pilih model detector .onnx dulu!"
+            tvStatus.text = "Pilih model Detector .onnx dulu!"
             return
         }
 
-        tvStatus.text = "Memuat model di ${currentBackend.label}..."
+        tvStatus.text = "Memuat Detector di ${currentBackend.label}..."
         lifecycleScope.launch {
             try {
                 val (finalBoxes, summary) = withContext(Dispatchers.IO) {
@@ -177,12 +219,13 @@ class MainActivity : AppCompatActivity() {
 
                         val prof = detector.collectProfile()
                         val merged = OnnxDetector.nms(collected, 0.45f)
+                            .sortedWith(compareBy<DetectionBox> { (it.y1 / 120f).toInt() }.thenByDescending { it.x1 })
                         val avgMs = if (windowStarts.isNotEmpty()) totalInferMs / windowStarts.size else 0L
 
                         val epStatus = when {
                             currentBackend == BackendType.CPU -> "CPU (${prof.cpuNodes} node)"
-                            prof.qnnNodes > 0 -> "${detector.activeBackendLabel} AKTIF (QNN ${prof.qnnTimePct}% waktu | QNN:${prof.qnnNodes} CPU:${prof.cpuNodes})"
-                            else -> "${detector.activeBackendLabel} FALLBACK CPU! (QNN:0 CPU:${prof.cpuNodes} | so=${if (prof.qnnLibFound) "OK" else "MISSING"}${prof.initError?.let { " | $it" } ?: ""})"
+                            prof.qnnNodes > 0 -> "${detector.activeBackendLabel} AKTIF (QNN ${prof.qnnTimePct}% | QNN:${prof.qnnNodes} CPU:${prof.cpuNodes})"
+                            else -> "${detector.activeBackendLabel} FALLBACK CPU (QNN:0 CPU:${prof.cpuNodes})"
                         }
 
                         val info = "$epStatus\nin=${detector.inputShapeStr} • ${windowStarts.size} win • avg ${avgMs}ms/win • ${merged.size} balon"
@@ -190,11 +233,93 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                detectedBoxes = finalBoxes
                 adapter?.updateDetections(finalBoxes)
                 tvStatus.text = summary
             } catch (t: Throwable) {
                 tvStatus.text = "Scan error: ${t.message}"
             }
         }
+    }
+
+    private fun runOcrOnBoxes() {
+        val reader = stripReader ?: run {
+            tvStatus.text = "Pilih CBZ & Scan balon dulu!"
+            return
+        }
+        if (detectedBoxes.isEmpty()) {
+            tvStatus.text = "Belum ada balon terdeteksi — tekan Scan dulu!"
+            return
+        }
+        val ocrModel = ocrModelFile ?: run {
+            tvStatus.text = "Pilih OCR ONNX dulu!"
+            return
+        }
+        val ocrDict = ocrDictFile ?: run {
+            tvStatus.text = "Pilih OCR Dict (.json / .txt / .yml) dulu!"
+            return
+        }
+
+        tvStatus.text = "Memuat OCR model di ${currentBackend.label}..."
+        lifecycleScope.launch {
+            try {
+                val (updated, summary) = withContext(Dispatchers.IO) {
+                    OcrEngine(applicationContext, ocrModel.absolutePath, ocrDict.absolutePath, currentBackend).use { engine ->
+                        val out = ArrayList<DetectionBox>(detectedBoxes.size)
+                        var totalMs = 0L
+                        var nonEmpty = 0
+
+                        for ((idx, box) in detectedBoxes.withIndex()) {
+                            val crop = reader.cropBox(box)
+                            val (txt, ms) = if (crop != null) {
+                                try {
+                                    engine.recognize(crop)
+                                } finally {
+                                    crop.recycle()
+                                }
+                            } else {
+                                "" to 0L
+                            }
+                            totalMs += ms
+                            if (txt.isNotEmpty()) nonEmpty++
+                            out.add(box.copy(text = txt))
+
+                            if ((idx + 1) % 3 == 0 || idx == detectedBoxes.lastIndex) {
+                                withContext(Dispatchers.Main) {
+                                    tvStatus.text = "OCR ${idx + 1}/${detectedBoxes.size} (${engine.mode.label} • ${engine.activeBackendLabel} • ${ms}ms)..."
+                                }
+                            }
+                        }
+
+                        val avgMs = if (out.isNotEmpty()) totalMs / out.size else 0L
+                        val info = "OCR selesai: ${engine.mode.label} (${engine.activeBackendLabel})\n" +
+                            "$nonEmpty/${out.size} balon terbaca • avg ${avgMs}ms/balon • Tap 'Teks' untuk cek hasil"
+                        out to info
+                    }
+                }
+
+                detectedBoxes = updated
+                adapter?.updateDetections(updated)
+                tvStatus.text = summary
+            } catch (t: Throwable) {
+                tvStatus.text = "OCR error: ${t.message}"
+            }
+        }
+    }
+
+    private fun showOcrDialog() {
+        val withText = detectedBoxes.mapIndexedNotNull { idx, b ->
+            if (b.text.isNotEmpty()) "#${idx + 1}: ${b.text}" else null
+        }
+        val body = if (withText.isEmpty()) {
+            "Belum ada hasil OCR. Tekan Scan lalu Baca OCR dulu."
+        } else {
+            withText.joinToString("\n\n")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Hasil OCR (${withText.size} balon)")
+            .setMessage(body)
+            .setPositiveButton("Tutup", null)
+            .show()
     }
 }

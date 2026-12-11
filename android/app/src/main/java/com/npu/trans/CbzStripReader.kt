@@ -135,6 +135,56 @@ class CbzStripReader(private val archiveFile: File) {
         return out
     }
 
+    fun cropBox(box: DetectionBox, padRatio: Float = 0.04f): Bitmap? {
+        val bw = max(1f, box.x2 - box.x1)
+        val bh = max(1f, box.y2 - box.y1)
+        val padX = bw * padRatio
+        val padY = bh * padRatio
+
+        val left = (box.x1 - padX).roundToInt().coerceIn(0, virtualWidth - 1)
+        val right = (box.x2 + padX).roundToInt().coerceIn(left + 1, virtualWidth)
+        val top = (box.y1 - padY).roundToInt().coerceIn(0, max(0, totalHeight - 1))
+        val bottom = (box.y2 + padY).roundToInt().coerceIn(top + 1, max(1, totalHeight))
+
+        val outW = max(1, right - left)
+        val outH = max(1, bottom - top)
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.WHITE)
+
+        ZipFile(archiveFile).use { zip ->
+            for (page in pages) {
+                if (page.globalBottomY <= top || page.globalTopY >= bottom) continue
+                val entry = zip.getEntry(page.entryName) ?: continue
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = 1
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val bmp = zip.getInputStream(entry).use { BitmapFactory.decodeStream(it, null, opts) }
+                    ?: continue
+
+                val intersectTop = max(top, page.globalTopY)
+                val intersectBottom = min(bottom, page.globalBottomY)
+
+                val relL = left.toFloat() / virtualWidth
+                val relR = right.toFloat() / virtualWidth
+                val relT = (intersectTop - page.globalTopY).toFloat() / page.virtualHeight
+                val relB = (intersectBottom - page.globalTopY).toFloat() / page.virtualHeight
+
+                val srcRect = Rect(
+                    (relL * bmp.width).roundToInt().coerceIn(0, bmp.width),
+                    (relT * bmp.height).roundToInt().coerceIn(0, bmp.height),
+                    (relR * bmp.width).roundToInt().coerceIn(0, bmp.width),
+                    (relB * bmp.height).roundToInt().coerceIn(0, bmp.height)
+                )
+                val dstRect = Rect(0, intersectTop - top, outW, intersectBottom - top)
+                canvas.drawBitmap(bmp, srcRect, dstRect, null)
+                bmp.recycle()
+            }
+        }
+        return out
+    }
+
     private fun calculateInSampleSize(origWidth: Int, reqWidth: Int): Int {
         var inSampleSize = 1
         while (origWidth / (inSampleSize * 2) >= reqWidth) {

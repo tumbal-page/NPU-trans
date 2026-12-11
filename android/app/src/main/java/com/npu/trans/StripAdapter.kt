@@ -31,13 +31,13 @@ class StripPageView @JvmOverloads constructor(
     }
 
     private val bgPaint = Paint().apply {
-        color = Color.argb(180, 0, 0, 0)
+        color = Color.argb(200, 13, 17, 23)
         style = Paint.Style.FILL
     }
 
     private val textPaint = Paint().apply {
-        color = Color.parseColor("#00E676")
-        textSize = 28f
+        color = Color.parseColor("#E6EDF3")
+        textSize = 26f
         isAntiAlias = true
     }
 
@@ -62,10 +62,15 @@ class StripPageView @JvmOverloads constructor(
             val bt = (b.y2 - page.globalTopY) * sy
             canvas.drawRect(l, t, r, bt, boxPaint)
 
-            val label = "${(b.confidence * 100).toInt()}%"
+            val label = if (b.text.isNotEmpty()) {
+                if (b.text.length > 18) b.text.take(18) + "…" else b.text
+            } else {
+                "${(b.confidence * 100).toInt()}%"
+            }
             val tw = textPaint.measureText(label)
-            canvas.drawRect(l, (t - 32f).coerceAtLeast(0f), l + tw + 12f, t.coerceAtLeast(32f), bgPaint)
-            canvas.drawText(label, l + 6f, (t - 6f).coerceAtLeast(26f), textPaint)
+            val topY = (t - 32f).coerceAtLeast(0f)
+            canvas.drawRect(l, topY, (l + tw + 12f).coerceAtMost(width.toFloat()), topY + 32f, bgPaint)
+            canvas.drawText(label, l + 6f, topY + 24f, textPaint)
         }
     }
 }
