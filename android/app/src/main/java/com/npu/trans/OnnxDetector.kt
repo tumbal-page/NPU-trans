@@ -4,34 +4,82 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import android.content.Context
 import android.graphics.Bitmap
+import android.system.Os
+import org.json.JSONArray
+import java.io.File
 import java.nio.FloatBuffer
 import kotlin.math.max
 import kotlin.math.min
 
+data class ProviderProfile(
+    val qnnNodes: Int,
+    val cpuNodes: Int,
+    val otherNodes: Int,
+    val qnnTimePct: Int,
+    val qnnLibFound: Boolean,
+    val initError: String?
+)
+
 class OnnxDetector(
+    context: Context,
     private val modelPath: String,
     private val backend: BackendType
 ) : AutoCloseable {
 
-    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
+    private val env: OrtEnvironment
     private val session: OrtSession
     val inputName: String
     val inputSize: Int
+    val inputShapeStr: String
     val activeBackendLabel: String
+    private val qnnLibFound: Boolean
+    private var initError: String? = null
+    private var profilingEnded = false
 
     init {
+        val nativeLibDir = context.applicationInfo.nativeLibraryDir
+        val adspPaths = listOf(
+            nativeLibDir,
+            "/odm/lib/rfsa/adsp",
+            "/vendor/lib/rfsa/adsp",
+            "/system/lib/rfsa/adsp",
+            "/system/vendor/lib/rfsa/adsp",
+            "/dsp"
+        ).joinToString(";")
+
+        try {
+            Os.setenv("ADSP_LIBRARY_PATH", adspPaths, true)
+        } catch (t: Throwable) {
+            initError = "ADSP env: ${t.message}"
+        }
+
+        env = OrtEnvironment.getEnvironment()
+
+        val htpFile = File(nativeLibDir, "libQnnHtp.so")
+        val gpuFile = File(nativeLibDir, "libQnnGpu.so")
+        qnnLibFound = when (backend) {
+            BackendType.NPU -> htpFile.exists()
+            BackendType.GPU -> gpuFile.exists()
+            BackendType.CPU -> true
+        }
+
+        val profilePrefix = File(context.cacheDir, "ort_prof").absolutePath
         val opts = OrtSession.SessionOptions().apply {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setIntraOpNumThreads(4)
+            enableProfiling(profilePrefix)
         }
 
         var usedLabel = backend.label
         try {
             when (backend) {
                 BackendType.NPU -> {
+                    val htpPath = if (htpFile.exists()) htpFile.absolutePath else "libQnnHtp.so"
                     opts.addQnn(
                         mapOf(
-                            "backend_path" to "libQnnHtp.so",
+                            "backend_path" to htpPath,
                             "htp_performance_mode" to "burst",
                             "enable_htp_fp16_precision" to "1",
                             "htp_graph_finalization_optimization_mode" to "3"
@@ -39,26 +87,29 @@ class OnnxDetector(
                     )
                 }
                 BackendType.GPU -> {
+                    val gpuPath = if (gpuFile.exists()) gpuFile.absolutePath else "libQnnGpu.so"
                     opts.addQnn(
                         mapOf(
-                            "backend_path" to "libQnnGpu.so"
+                            "backend_path" to gpuPath
                         )
                     )
                 }
-                BackendType.CPU -> {
-                    opts.setIntraOpNumThreads(4)
-                }
+                BackendType.CPU -> Unit
             }
         } catch (t: Throwable) {
-            usedLabel = "CPU(fallback)"
+            usedLabel = "CPU(err)"
+            initError = t.message?.take(60)
         }
 
         session = try {
             env.createSession(modelPath, opts)
         } catch (t: Throwable) {
             usedLabel = "CPU(fallback)"
+            initError = t.message?.take(60)
             val fallbackOpts = OrtSession.SessionOptions().apply {
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 setIntraOpNumThreads(4)
+                enableProfiling(profilePrefix)
             }
             env.createSession(modelPath, fallbackOpts)
         }
@@ -68,8 +119,50 @@ class OnnxDetector(
         inputName = firstInput.key
         val tensorInfo = firstInput.value.info as? TensorInfo
         val shape = tensorInfo?.shape
+        inputShapeStr = shape?.joinToString(prefix = "[", postfix = "]") ?: "[?]"
         val h = shape?.getOrNull(2)?.toInt() ?: 640
         inputSize = if (h > 0) h else 640
+    }
+
+    fun collectProfile(): ProviderProfile {
+        if (profilingEnded) {
+            return ProviderProfile(0, 0, 0, 0, qnnLibFound, initError)
+        }
+        profilingEnded = true
+        return try {
+            val tracePath = session.endProfiling()
+            val traceFile = File(tracePath)
+            val text = if (traceFile.exists()) traceFile.readText() else "[]"
+            traceFile.delete()
+
+            val arr = JSONArray(text)
+            var qnnNodes = 0
+            var cpuNodes = 0
+            var otherNodes = 0
+            var qnnUs = 0L
+            var totalUs = 0L
+
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("cat") != "Node") continue
+                val dur = obj.optLong("dur", 0L)
+                val provider = obj.optJSONObject("args")?.optString("provider") ?: ""
+                totalUs += dur
+                when {
+                    provider.contains("QNN", ignoreCase = true) -> {
+                        qnnNodes++
+                        qnnUs += dur
+                    }
+                    provider.contains("CPU", ignoreCase = true) -> cpuNodes++
+                    provider.isNotEmpty() -> otherNodes++
+                }
+            }
+
+            val pct = if (totalUs > 0L) ((qnnUs * 100L) / totalUs).toInt() else 0
+            ProviderProfile(qnnNodes, cpuNodes, otherNodes, pct, qnnLibFound, initError)
+        } catch (t: Throwable) {
+            ProviderProfile(0, 0, 0, 0, qnnLibFound, initError ?: "prof: ${t.message?.take(40)}")
+        }
     }
 
     fun detectWindow(
@@ -204,6 +297,13 @@ class OnnxDetector(
     }
 
     override fun close() {
+        if (!profilingEnded) {
+            try {
+                File(session.endProfiling()).delete()
+            } catch (_: Throwable) {
+            }
+            profilingEnded = true
+        }
         session.close()
     }
 

@@ -11,8 +11,8 @@ android {
         applicationId = "com.npu.trans"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -61,5 +61,5 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.22.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0")
 }

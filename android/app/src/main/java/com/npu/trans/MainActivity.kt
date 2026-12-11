@@ -125,7 +125,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 val (finalBoxes, summary) = withContext(Dispatchers.IO) {
-                    OnnxDetector(model.absolutePath, currentBackend).use { detector ->
+                    OnnxDetector(applicationContext, model.absolutePath, currentBackend).use { detector ->
                         val modelSize = detector.inputSize
                         val winSize = reader.virtualWidth
                         val step = max(1, (winSize * 0.75f).toInt())
@@ -175,10 +175,17 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
 
+                        val prof = detector.collectProfile()
                         val merged = OnnxDetector.nms(collected, 0.45f)
                         val avgMs = if (windowStarts.isNotEmpty()) totalInferMs / windowStarts.size else 0L
-                        val info = "${detector.activeBackendLabel} • input ${modelSize}x${modelSize} • " +
-                            "${windowStarts.size} win • avg ${avgMs}ms/win • ${merged.size} balon"
+
+                        val epStatus = when {
+                            currentBackend == BackendType.CPU -> "CPU (${prof.cpuNodes} node)"
+                            prof.qnnNodes > 0 -> "${detector.activeBackendLabel} AKTIF (QNN ${prof.qnnTimePct}% waktu | QNN:${prof.qnnNodes} CPU:${prof.cpuNodes})"
+                            else -> "${detector.activeBackendLabel} FALLBACK CPU! (QNN:0 CPU:${prof.cpuNodes} | so=${if (prof.qnnLibFound) "OK" else "MISSING"}${prof.initError?.let { " | $it" } ?: ""})"
+                        }
+
+                        val info = "$epStatus\nin=${detector.inputShapeStr} • ${windowStarts.size} win • avg ${avgMs}ms/win • ${merged.size} balon"
                         merged to info
                     }
                 }
