@@ -89,6 +89,8 @@ class OnnxDetector(
                             "backend_path" to htpPath,
                             "htp_performance_mode" to "burst",
                             "enable_htp_fp16_precision" to "1",
+                            "htp_arch" to "73",
+                            "soc_model" to "68",
                             "htp_graph_finalization_optimization_mode" to "2"
                         )
                     )
