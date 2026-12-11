@@ -4,10 +4,12 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtLoggingLevel
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.system.Os
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.FloatBuffer
@@ -32,16 +34,22 @@ class OcrEngine(
     private val env: OrtEnvironment
     private val htpFile: File
     private val gpuFile: File
+    private val profilePrefix: String
     private val fallbackChain: List<BackendType>
     private var chainIdx = 0
     private var session: OrtSession
 
     val mode: OcrMode
+    val inputShapeStr: String
     var activeBackendLabel: String
         private set
     private val hasValidMask: Boolean
     private val inputName: String
     private val vocab: List<String>
+
+    private val qnnLibFound: Boolean
+    private var initError: String? = null
+    private var profilingEnded = false
 
     init {
         val nativeLibDir = context.applicationInfo.nativeLibraryDir
@@ -61,6 +69,13 @@ class OcrEngine(
         env = OrtEnvironment.getEnvironment(OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING, "NPU-Trans")
         htpFile = File(nativeLibDir, "libQnnHtp.so")
         gpuFile = File(nativeLibDir, "libQnnGpu.so")
+        profilePrefix = File(context.cacheDir, "ort_ocr_prof").absolutePath
+
+        qnnLibFound = when (backend) {
+            BackendType.NPU -> htpFile.exists()
+            BackendType.GPU -> gpuFile.exists()
+            BackendType.CPU -> true
+        }
 
         fallbackChain = when (backend) {
             BackendType.NPU -> listOf(BackendType.NPU, BackendType.GPU, BackendType.CPU)
@@ -70,7 +85,6 @@ class OcrEngine(
 
         var created: OrtSession? = null
         var usedLabel = backend.label
-        var lastErr: String? = null
         for ((idx, candidate) in fallbackChain.withIndex()) {
             try {
                 created = env.createSession(modelPath, buildOptions(candidate))
@@ -78,17 +92,21 @@ class OcrEngine(
                 usedLabel = if (idx == 0) candidate.label else "${backend.label}->${candidate.label}"
                 break
             } catch (t: Throwable) {
-                lastErr = t.message
+                if (initError == null) {
+                    initError = "${candidate.label}: ${t.message?.take(100)}"
+                }
             }
         }
 
-        session = created ?: throw IllegalStateException("Gagal load OCR model: $lastErr")
+        session = created ?: throw IllegalStateException("Gagal load OCR model: $initError")
         activeBackendLabel = usedLabel
 
         val inputs = session.inputInfo.keys
         mode = if ("P" in inputs && "R" in inputs && "C" in inputs) OcrMode.NAR else OcrMode.PPOCR_CTC
         hasValidMask = "V" in inputs
         inputName = session.inputInfo.keys.first()
+        val ti = session.inputInfo[inputName]?.info as? TensorInfo
+        inputShapeStr = ti?.shape?.joinToString(prefix = "[", postfix = "]") ?: "[?]"
         vocab = loadDictionary(File(dictPath), mode)
     }
 
@@ -96,12 +114,18 @@ class OcrEngine(
         return OrtSession.SessionOptions().apply {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             setIntraOpNumThreads(4)
+            enableProfiling(profilePrefix)
             try {
+                // Pin Paddle2ONNX (PP-OCRv4/v5/v6) & standard symbolic dims to static [1, 3, 48, 320]
                 setSymbolicDimensionValue("N", 1L)
                 setSymbolicDimensionValue("batch", 1L)
                 setSymbolicDimensionValue("batch_size", 1L)
+                setSymbolicDimensionValue("DynamicDimension.0", 1L)
+                setSymbolicDimensionValue("p2o.DynamicDimension.0", 1L)
                 setSymbolicDimensionValue("width", 320L)
                 setSymbolicDimensionValue("dynamic_axes_1", 320L)
+                setSymbolicDimensionValue("DynamicDimension.1", 320L)
+                setSymbolicDimensionValue("p2o.DynamicDimension.1", 320L)
             } catch (_: Throwable) {
             }
             when (target) {
@@ -127,7 +151,16 @@ class OcrEngine(
         }
     }
 
-    private fun switchToNextBackend(): Boolean {
+    private fun switchToNextBackend(cause: Throwable): Boolean {
+        if (initError == null) {
+            initError = "${fallbackChain[chainIdx].label} run: ${cause.message?.take(100)}"
+        }
+        if (!profilingEnded) {
+            try {
+                File(session.endProfiling()).delete()
+            } catch (_: Throwable) {
+            }
+        }
         try {
             session.close()
         } catch (_: Throwable) {
@@ -137,9 +170,11 @@ class OcrEngine(
             val candidate = fallbackChain[chainIdx]
             try {
                 session = env.createSession(modelPath, buildOptions(candidate))
+                profilingEnded = false
                 activeBackendLabel = "${backend.label}->${candidate.label}"
                 return true
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                initError = "${candidate.label}: ${t.message?.take(100)}"
             }
         }
         return false
@@ -152,10 +187,51 @@ class OcrEngine(
                 return block(session)
             } catch (t: Throwable) {
                 lastErr = t
-                if (!switchToNextBackend()) {
+                if (!switchToNextBackend(t)) {
                     throw lastErr
                 }
             }
+        }
+    }
+
+    fun collectProfile(): ProviderProfile {
+        if (profilingEnded) {
+            return ProviderProfile(0, 0, 0, 0, qnnLibFound, initError)
+        }
+        profilingEnded = true
+        return try {
+            val tracePath = session.endProfiling()
+            val traceFile = File(tracePath)
+            val text = if (traceFile.exists()) traceFile.readText() else "[]"
+            traceFile.delete()
+
+            val arr = JSONArray(text)
+            var qnnNodes = 0
+            var cpuNodes = 0
+            var otherNodes = 0
+            var qnnUs = 0L
+            var totalUs = 0L
+
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("cat") != "Node") continue
+                val dur = obj.optLong("dur", 0L)
+                val provider = obj.optJSONObject("args")?.optString("provider") ?: ""
+                totalUs += dur
+                when {
+                    provider.contains("QNN", ignoreCase = true) -> {
+                        qnnNodes++
+                        qnnUs += dur
+                    }
+                    provider.contains("CPU", ignoreCase = true) -> cpuNodes++
+                    provider.isNotEmpty() -> otherNodes++
+                }
+            }
+
+            val pct = if (totalUs > 0L) ((qnnUs * 100L) / totalUs).toInt() else 0
+            ProviderProfile(qnnNodes, cpuNodes, otherNodes, pct, qnnLibFound, initError)
+        } catch (t: Throwable) {
+            ProviderProfile(0, 0, 0, 0, qnnLibFound, initError ?: "prof: ${t.message?.take(40)}")
         }
     }
 
@@ -379,6 +455,13 @@ class OcrEngine(
     }
 
     override fun close() {
+        if (!profilingEnded) {
+            try {
+                File(session.endProfiling()).delete()
+            } catch (_: Throwable) {
+            }
+            profilingEnded = true
+        }
         session.close()
     }
 

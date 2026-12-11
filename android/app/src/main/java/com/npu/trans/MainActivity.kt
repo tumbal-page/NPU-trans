@@ -291,9 +291,14 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
 
+                        val prof = engine.collectProfile()
                         val avgMs = if (out.isNotEmpty()) totalMs / out.size else 0L
-                        val info = "OCR selesai: ${engine.mode.label} (${engine.activeBackendLabel})\n" +
-                            "$nonEmpty/${out.size} balon terbaca • avg ${avgMs}ms/balon • Tap 'Teks' untuk cek hasil"
+                        val epStatus = when {
+                            currentBackend == BackendType.CPU -> "CPU (${prof.cpuNodes} node)"
+                            prof.qnnNodes > 0 -> "${engine.activeBackendLabel} AKTIF (QNN ${prof.qnnTimePct}% | QNN:${prof.qnnNodes} CPU:${prof.cpuNodes})"
+                            else -> "${engine.activeBackendLabel} FALLBACK CPU (QNN:0 CPU:${prof.cpuNodes})"
+                        }
+                        val info = "${engine.mode.label} • $epStatus\nin=${engine.inputShapeStr} • $nonEmpty/${out.size} balon • avg ${avgMs}ms/balon"
                         out to info
                     }
                 }

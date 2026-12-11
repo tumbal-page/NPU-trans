@@ -17,6 +17,7 @@ import kotlin.math.min
 
 enum class DetectorMode(val label: String) {
     YOLO("YOLO"),
+    CTD("CTD-YOLOv5"),
     RT_DETR("RT-DETR")
 }
 
@@ -76,7 +77,7 @@ class OnnxDetector(
         env = OrtEnvironment.getEnvironment(OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING, "NPU-Trans")
         htpFile = File(nativeLibDir, "libQnnHtp.so")
         gpuFile = File(nativeLibDir, "libQnnGpu.so")
-        profilePrefix = File(context.cacheDir, "ort_prof").absolutePath
+        profilePrefix = File(context.cacheDir, "ort_det_prof").absolutePath
 
         qnnLibFound = when (backend) {
             BackendType.NPU -> htpFile.exists()
@@ -113,12 +114,15 @@ class OnnxDetector(
         inputName = inputKeys.firstOrNull { it != origSizeInputName } ?: inputKeys.first()
 
         val outputKeys = session.outputInfo.keys
-        mode = if (origSizeInputName != null ||
-            (outputKeys.size >= 3 && outputKeys.any { it.equals("boxes", ignoreCase = true) })
-        ) {
-            DetectorMode.RT_DETR
-        } else {
-            DetectorMode.YOLO
+        val has4dMaskOut = session.outputInfo.values.any { info ->
+            val ti = info.info as? TensorInfo
+            ti != null && ti.shape.size == 4
+        }
+        mode = when {
+            origSizeInputName != null ||
+                (outputKeys.size >= 3 && outputKeys.any { it.equals("boxes", ignoreCase = true) }) -> DetectorMode.RT_DETR
+            outputKeys.size >= 2 && (has4dMaskOut || outputKeys.any { it.equals("blk", ignoreCase = true) }) -> DetectorMode.CTD
+            else -> DetectorMode.YOLO
         }
 
         val tensorInfo = session.inputInfo[inputName]?.info as? TensorInfo
@@ -289,13 +293,27 @@ class OnnxDetector(
                 val inputs = mapOf(inputName to tensor)
                 runWithFallback { s ->
                     s.run(inputs).use { results ->
-                        parseYoloOutput(results[0].value, n.toFloat(), confThreshold)
+                        val bboxOut = findBboxOutput(results)
+                        parseYoloOrCtdOutput(bboxOut, n.toFloat(), confThreshold)
                     }
                 }
             }
         }
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         return rawBoxes to elapsedMs
+    }
+
+    private fun findBboxOutput(results: OrtSession.Result): Any? {
+        val byBlk = results.get("blk").orElse(null)?.value
+        if (byBlk != null) return byBlk
+        for (i in 0 until results.size()) {
+            val v = results[i].value
+            if (v is Array<*> && v.firstOrNull() is Array<*>) {
+                val inner = (v.firstOrNull() as? Array<*>)?.firstOrNull()
+                if (inner is FloatArray) return v
+            }
+        }
+        return if (results.size() > 0) results[0].value else null
     }
 
     private fun parseRtDetrOutput(
@@ -337,7 +355,6 @@ class OnnxDetector(
             }
         }
 
-        // Prefer tight text_bubble (1) & text_free (2) crops for OCR; keep bubble (0) only if no text box overlaps it
         val keptText = nms(textBoxes, 0.45f)
         val keptBubbles = nms(bubbleBoxes, 0.45f)
         val finalBoxes = ArrayList<DetectionBox>(keptText.size + keptBubbles.size)
@@ -411,7 +428,7 @@ class OnnxDetector(
         }
     }
 
-    private fun parseYoloOutput(
+    private fun parseYoloOrCtdOutput(
         outVal: Any?,
         modelDim: Float,
         confThresh: Float
@@ -425,17 +442,18 @@ class OnnxDetector(
         val cols = matrix[0].size
         val candidates = mutableListOf<DetectionBox>()
 
-        if (cols == 6 && rows > 6) {
+        // 1. End-to-end NMS YOLO (e.g. YOLO26 [1, 300, 6] -> x1, y1, x2, y2, conf, cls)
+        if (cols == 6 && rows in 7..1000) {
             for (r in 0 until rows) {
                 val conf = matrix[r][4]
                 if (conf < confThresh) continue
                 val scale = if (matrix[r][2] <= 1.5f && matrix[r][3] <= 1.5f) modelDim else 1f
                 candidates.add(
                     DetectionBox(
-                        x1 = matrix[r][0] * scale,
-                        y1 = matrix[r][1] * scale,
-                        x2 = matrix[r][2] * scale,
-                        y2 = matrix[r][3] * scale,
+                        x1 = (matrix[r][0] * scale).coerceIn(0f, modelDim),
+                        y1 = (matrix[r][1] * scale).coerceIn(0f, modelDim),
+                        x2 = (matrix[r][2] * scale).coerceIn(0f, modelDim),
+                        y2 = (matrix[r][3] * scale).coerceIn(0f, modelDim),
                         confidence = conf,
                         classId = matrix[r][5].toInt()
                     )
@@ -444,6 +462,43 @@ class OnnxDetector(
             return nms(candidates, 0.45f)
         }
 
+        // 2. Comic Text Detector / YOLOv5 raw anchors [1, N(>1000), 6..64] -> cx, cy, w, h, obj_conf, cls_conf...
+        if (mode == DetectorMode.CTD && cols in 6..64 && rows > 1000) {
+            val numClasses = cols - 5
+            for (r in 0 until rows) {
+                val objConf = matrix[r][4]
+                if (objConf < confThresh) continue
+                var bestClsConf = 1f
+                var bestCls = 0
+                if (numClasses > 0) {
+                    bestClsConf = 0f
+                    for (cls in 0 until numClasses) {
+                        val s = matrix[r][5 + cls]
+                        if (s > bestClsConf) {
+                            bestClsConf = s
+                            bestCls = cls
+                        }
+                    }
+                }
+                val finalConf = objConf * bestClsConf
+                if (finalConf < confThresh) continue
+
+                val cx = matrix[r][0]
+                val cy = matrix[r][1]
+                val w = matrix[r][2]
+                val h = matrix[r][3]
+                val scale = if (cx <= 1.5f && w <= 1.5f) modelDim else 1f
+                val x1 = ((cx - w / 2f) * scale).coerceIn(0f, modelDim)
+                val y1 = ((cy - h / 2f) * scale).coerceIn(0f, modelDim)
+                val x2 = ((cx + w / 2f) * scale).coerceIn(0f, modelDim)
+                val y2 = ((cy + h / 2f) * scale).coerceIn(0f, modelDim)
+                if (x2 - x1 < 4f || y2 - y1 < 4f) continue
+                candidates.add(DetectionBox(x1, y1, x2, y2, finalConf, bestCls))
+            }
+            return nms(candidates, 0.45f)
+        }
+
+        // 3. YOLOv8/v11 [1, 4+C, N]
         if (rows in 5..64 && cols > rows) {
             val numClasses = rows - 4
             for (c in 0 until cols) {
@@ -465,10 +520,10 @@ class OnnxDetector(
                 val scale = if (cx <= 1.5f && w <= 1.5f) modelDim else 1f
                 candidates.add(
                     DetectionBox(
-                        x1 = (cx - w / 2f) * scale,
-                        y1 = (cy - h / 2f) * scale,
-                        x2 = (cx + w / 2f) * scale,
-                        y2 = (cy + h / 2f) * scale,
+                        x1 = ((cx - w / 2f) * scale).coerceIn(0f, modelDim),
+                        y1 = ((cy - h / 2f) * scale).coerceIn(0f, modelDim),
+                        x2 = ((cx + w / 2f) * scale).coerceIn(0f, modelDim),
+                        y2 = ((cy + h / 2f) * scale).coerceIn(0f, modelDim),
                         confidence = bestConf,
                         classId = bestCls
                     )
@@ -477,6 +532,7 @@ class OnnxDetector(
             return nms(candidates, 0.45f)
         }
 
+        // 4. Generic [1, N, 4+C] (non-CTD)
         if (cols in 5..64 && rows > cols) {
             val numClasses = cols - 4
             for (r in 0 until rows) {
@@ -498,10 +554,10 @@ class OnnxDetector(
                 val scale = if (cx <= 1.5f && w <= 1.5f) modelDim else 1f
                 candidates.add(
                     DetectionBox(
-                        x1 = (cx - w / 2f) * scale,
-                        y1 = (cy - h / 2f) * scale,
-                        x2 = (cx + w / 2f) * scale,
-                        y2 = (cy + h / 2f) * scale,
+                        x1 = ((cx - w / 2f) * scale).coerceIn(0f, modelDim),
+                        y1 = ((cy - h / 2f) * scale).coerceIn(0f, modelDim),
+                        x2 = ((cx + w / 2f) * scale).coerceIn(0f, modelDim),
+                        y2 = ((cy + h / 2f) * scale).coerceIn(0f, modelDim),
                         confidence = bestConf,
                         classId = bestCls
                     )
