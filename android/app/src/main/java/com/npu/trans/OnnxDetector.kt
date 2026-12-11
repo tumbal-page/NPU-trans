@@ -2,6 +2,7 @@ package com.npu.trans
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtLoggingLevel
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.content.Context
@@ -55,7 +56,7 @@ class OnnxDetector(
             initError = "ADSP env: ${t.message}"
         }
 
-        env = OrtEnvironment.getEnvironment()
+        env = OrtEnvironment.getEnvironment(OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING, "NPU-Trans")
 
         val htpFile = File(nativeLibDir, "libQnnHtp.so")
         val gpuFile = File(nativeLibDir, "libQnnGpu.so")
@@ -165,7 +166,17 @@ class OnnxDetector(
             }
 
             val pct = if (totalUs > 0L) ((qnnUs * 100L) / totalUs).toInt() else 0
-            ProviderProfile(qnnNodes, cpuNodes, otherNodes, pct, qnnLibFound, initError)
+            val diag = if (qnnNodes == 0 && backend != BackendType.CPU) {
+                val log = try {
+                    val pid = android.os.Process.myPid()
+                    val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "--pid=$pid", "-v", "brief"))
+                    proc.inputStream.bufferedReader().readLines()
+                        .filter { l -> val x = l.lowercase(); "qnn" in x || "onnx" in x || "htp" in x || "fastrpc" in x }
+                        .takeLast(4).joinToString(" | ") { it.take(100) }
+                } catch (e: Throwable) { "logerr:${e.message}" }
+                listOfNotNull(initError, log.ifEmpty { "no-qnn-log" }).joinToString(" | ")
+            } else initError
+            ProviderProfile(qnnNodes, cpuNodes, otherNodes, pct, qnnLibFound, diag)
         } catch (t: Throwable) {
             ProviderProfile(0, 0, 0, 0, qnnLibFound, initError ?: "prof: ${t.message?.take(40)}")
         }
