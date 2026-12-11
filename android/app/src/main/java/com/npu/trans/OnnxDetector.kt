@@ -89,7 +89,7 @@ class OnnxDetector(
                             "backend_path" to htpPath,
                             "htp_performance_mode" to "burst",
                             "enable_htp_fp16_precision" to "1",
-                            "htp_graph_finalization_optimization_mode" to "3"
+                            "htp_graph_finalization_optimization_mode" to "2"
                         )
                     )
                 }
@@ -105,14 +105,14 @@ class OnnxDetector(
             }
         } catch (t: Throwable) {
             usedLabel = "CPU(err)"
-            initError = t.message?.take(60)
+            initError = t.message?.take(350)
         }
 
         session = try {
             env.createSession(modelPath, opts)
         } catch (t: Throwable) {
             usedLabel = "CPU(fallback)"
-            initError = t.message?.take(60)
+            initError = t.message?.take(350)
             val fallbackOpts = OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 setIntraOpNumThreads(4)
