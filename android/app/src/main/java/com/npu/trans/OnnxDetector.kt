@@ -70,6 +70,12 @@ class OnnxDetector(
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             setIntraOpNumThreads(4)
             enableProfiling(profilePrefix)
+            try {
+                addFreeDimensionOverrideByName("batch", 1L)
+                addFreeDimensionOverrideByName("batch_size", 1L)
+                addFreeDimensionOverrideByName("height", 640L)
+                addFreeDimensionOverrideByName("width", 640L)
+            } catch (_: Throwable) {}
         }
 
         var usedLabel = backend.label
